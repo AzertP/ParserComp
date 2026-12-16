@@ -8,13 +8,10 @@ DOI: [10.5281/zenodo.19231343](https://doi.org/10.5281/zenodo.19231343)
 
 ## Running the benchmarks
 
-After cloning the repository, initialise its Tree-sitter Java submodule:
-
-```bash
-git submodule update --init --recursive
-```
-
-Alternatively, clone the repository with `git clone --recurse-submodules`.
+GitHub's **Download ZIP** includes the Java grammar and its Rust bindings.
+The [tree-sitter-java](tree-sitter-java/) directory contains the upstream
+[Tree-sitter Java revision e10607b4](https://github.com/tree-sitter/tree-sitter-java/tree/e10607b45ff745f5f876bfa3e94fbcc6b44bdc11)
+under its [MIT license](tree-sitter-java/LICENSE).
 
 Install the prerequisites described in [INSTALL.md](INSTALL.md), then build the
 release binaries:
@@ -234,7 +231,6 @@ does not select or run benchmarks automatically. Enable the desired `CONFIGS`
 entries in the Rust source (`src/bin/benchmark_csv.rs`) before building the image:
 
 ```bash
-git submodule update --init --recursive
 docker build -t parser-comparison .
 ```
 

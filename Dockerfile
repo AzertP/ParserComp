@@ -2,7 +2,6 @@
 # generalized parser implementations in this repository.
 #
 # Build:
-#   git submodule update --init --recursive
 #   docker build -t parser-comparison .
 #
 # Open an interactive shell in the prepared environment:

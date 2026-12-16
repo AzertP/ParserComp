@@ -1,13 +1,13 @@
 # Installation
 
-Run commands from the repository root.
+Extract the GitHub ZIP or clone the repository and run commands from the project root.
+Tree-sitter Java is included in `tree-sitter-java/`.
 
 ## Docker
 
 Requires Docker.
 
 ```bash
-git submodule update --init --recursive
 docker build -t parser-comparison .
 docker run --rm parser-comparison cargo test --release --locked --offline
 ```
@@ -24,7 +24,6 @@ Requires Rust 1.85.0 via [rustup](https://rustup.rs), a C compiler, and Python
 3.10+ for analysis. No third-party Python packages are required.
 
 ```bash
-git submodule update --init --recursive
 cargo build --release --locked
 cargo test --release --locked
 ```

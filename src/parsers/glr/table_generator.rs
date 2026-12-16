@@ -692,7 +692,12 @@ impl<'a> TableGenerator<'a> {
                                     _ => None,
                                 })
                                 .collect();
-                            let sppf_label = self.sppf.get_sequence(&nt_ids);
+                            // With no recognized prefix the entire LHS is nullable.
+                            let sppf_label = if item.dot == 0 {
+                                self.sppf.get_single(item.lhs)
+                            } else {
+                                self.sppf.get_sequence(&nt_ids)
+                            };
                             let action = Action::Reduce(item.lhs, item.dot, sppf_label);
                             table
                                 .get_mut(state_id)
@@ -1162,8 +1167,7 @@ impl SPPF {
                             .collect();
 
                         if nt_ids.len() == 1 {
-                            // Add single child
-                            i_map.insert(NullableLabel::Single(nt_ids[0]), counter);
+                            // Singletons already have a unique ID from step 1.
                             continue;
                         }
 

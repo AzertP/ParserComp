@@ -313,9 +313,7 @@ impl ParserSPPF {
             for rhs in productions {
                 // Empty production - add epsilon child
                 if rhs.is_empty() {
-                    sppf.get_node_mut(lhs_node_id)
-                        .children
-                        .push(SPPFChild::Node(eps_id));
+                    sppf.get_node_mut(lhs_node_id).add_children(vec![eps_id]);
                 }
                 // Check if all symbols in RHS are nullable
                 else {
@@ -342,9 +340,7 @@ impl ParserSPPF {
                             }
                         }
                         if !child_ids.is_empty() {
-                            sppf.get_node_mut(lhs_node_id)
-                                .children
-                                .push(SPPFChild::Packing(child_ids));
+                            sppf.get_node_mut(lhs_node_id).add_children(child_ids);
                         }
                     }
                 }
@@ -432,9 +428,7 @@ impl ParserSPPF {
             match nullable_label {
                 NullableLabel::Single(_nt_id) => {
                     // Add epsilon as child
-                    sppf.get_node_mut(sppf_node_id)
-                        .children
-                        .push(SPPFChild::Node(eps_id));
+                    sppf.get_node_mut(sppf_node_id).add_children(vec![eps_id]);
                 }
                 NullableLabel::Sequence(nt_ids) => {
                     // Add each nullable NT in the sequence as a child
@@ -779,7 +773,7 @@ impl RnglrParser {
                 for &(child_id, edge_id) in &node.children {
                     let child = gss.get_node(child_id);
                     if child.label == 0 {
-                        return Some(self.sppf_to_parse_tree(&sppf, edge_id));
+                        return self.sppf_to_parse_tree(&sppf, edge_id);
                     }
                 }
                 // Accepted but no tree (recognizer mode)
@@ -949,101 +943,78 @@ impl RnglrParser {
         *shifts = new_shifts;
     }
 
-    /// Convert SPPF node to ParseTree (Iterative version with cycle detection)
-    pub(crate) fn sppf_to_parse_tree(&self, sppf: &ParserSPPF, root_node_id: usize) -> ParseTree {
-        // Estimate capacity based on SPPF size to reduce allocations
-        let estimated_size = sppf.nodes.len().min(256);
+    /// Select one finite derivation without recursively traversing deep inputs.
+    fn sppf_to_parse_tree(&self, sppf: &ParserSPPF, root: usize) -> Option<ParseTree> {
+        struct Frame {
+            id: usize,
+            alternative: usize,
+            // The completed children of this frame occupy results[base..].
+            base: usize,
+        }
 
-        let mut visited: HashSet<usize> =
-            HashSet::with_capacity_and_hasher(estimated_size, Default::default());
+        let mut stack = vec![Frame {
+            id: root,
+            alternative: 0,
+            base: 0,
+        }];
+        let mut results = Vec::new();
+        let mut active = HashSet::default();
+        active.insert(root);
 
-        // Stack holds: (NodeID, num_children, current_child_idx, first_child_offset)
-        // We store children inline in a separate vec to avoid allocating Vec per node
-        let mut stack: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(estimated_size);
-        let mut all_children: Vec<usize> = Vec::with_capacity(estimated_size * 2);
-
-        // Get root children and push to stack
-        let root_node = sppf.get_node(root_node_id);
-        let root_child_offset = all_children.len();
-        let root_num_children = self.get_flattened_children_inline(root_node, &mut all_children);
-        stack.push((root_node_id, root_num_children, 0, root_child_offset));
-        visited.insert(root_node_id);
-
-        // Results stack holds constructed ParseTree nodes
-        let mut results: Vec<ParseTree> = Vec::with_capacity(estimated_size);
-
-        // Epsilon node for cycles (reused)
-        let epsilon_tree = ParseTree::from_str("ε", vec![]);
-
-        loop {
-            if let Some((_, num_children, child_idx, child_offset)) = stack.last_mut() {
-                if *child_idx < *num_children {
-                    // Get next child
-                    let next_child_id = all_children[*child_offset + *child_idx];
-                    *child_idx += 1;
-
-                    // Check if already visited - if so, add epsilon placeholder
-                    if visited.contains(&next_child_id) {
-                        // Already processed this node - add epsilon to avoid duplicates/cycles
-                        results.push(epsilon_tree.clone());
-                        continue;
+        while let Some(frame) = stack.last_mut() {
+            let node = sppf.get_node(frame.id);
+            let index = results.len() - frame.base;
+            // Direct children form one sequence. Each packed sequence is a
+            // separate choice, including explicit epsilon productions.
+            let next = match node.children.get(frame.alternative) {
+                Some(SPPFChild::Packing(ids)) => ids.get(index).copied(),
+                _ => match node.children.get(index) {
+                    Some(SPPFChild::Node(id)) => Some(*id),
+                    _ => None,
+                },
+            };
+            if let Some(id) = next {
+                if active.insert(id) {
+                    stack.push(Frame {
+                        id,
+                        alternative: 0,
+                        base: results.len(),
+                    });
+                    continue;
+                }
+                // A back edge invalidates this choice. Undo its partial tree
+                // and try the nearest ancestor with an untried alternative.
+                loop {
+                    let f = stack.last_mut()?;
+                    results.truncate(f.base);
+                    let children = &sppf.get_node(f.id).children;
+                    if matches!(children.get(f.alternative + 1), Some(SPPFChild::Packing(_))) {
+                        f.alternative += 1;
+                        break;
                     }
-
-                    visited.insert(next_child_id);
-
-                    // Get children for next node
-                    let next_node = sppf.get_node(next_child_id);
-                    let next_child_offset = all_children.len();
-                    let next_num_children =
-                        self.get_flattened_children_inline(next_node, &mut all_children);
-                    stack.push((next_child_id, next_num_children, 0, next_child_offset));
-                } else {
-                    // All children processed for this node. Build the ParseTree.
-                    let (finished_id, finished_num_children, _, _) = stack.pop().unwrap();
-
-                    // Pop the results corresponding to this node's children
-                    let start_idx = results.len().saturating_sub(finished_num_children);
-                    let node_children: Vec<ParseTree> = results.drain(start_idx..).collect();
-
-                    // Determine the name (Label) of the node
-                    let node = sppf.get_node(finished_id);
-                    let name = self.get_node_name(node.label);
-
-                    results.push(ParseTree::from_str(&name, node_children));
+                    active.remove(&f.id);
+                    stack.pop();
                 }
             } else {
-                // Stack is empty, we're done
-                break;
+                let children = results.split_off(frame.base);
+                results.push(ParseTree::from_str(
+                    &self.get_node_name(node.label),
+                    children,
+                ));
+                active.remove(&frame.id);
+                stack.pop();
             }
         }
-
-        results
-            .pop()
-            .expect("Failed to generate parse tree: stack empty")
-    }
-
-    /// Helper to get children IDs inline, flattening packing nodes (mimics original logic)
-    /// Returns the number of children added
-    #[inline]
-    fn get_flattened_children_inline(&self, node: &SPPFNode, ids: &mut Vec<usize>) -> usize {
-        let start_len = ids.len();
-        for child in &node.children {
-            match child {
-                SPPFChild::Node(id) => ids.push(*id),
-                SPPFChild::Packing(p_ids) => {
-                    // For ambiguous parses, the original logic flattened the packing nodes.
-                    // We preserve that behavior here.
-                    ids.extend_from_slice(p_ids);
-                }
-            }
-        }
-        ids.len() - start_len
+        results.pop()
     }
 
     /// Get node name from label with caching to avoid repeated string allocations
     #[inline]
     fn get_node_name(&self, label: i64) -> String {
         if let Some(grammar) = &self.grammar {
+            if label < i64::MIN / 4 {
+                return String::new();
+            }
             if label < 0 {
                 // Non-terminal: labels are -(nt_id + 1), so subtract 1
                 let nt_id = ((-label) - 1) as u32;
@@ -1456,7 +1427,7 @@ impl BrnglrParser {
                     let child = gss.get_node(child_id);
                     if child.label == 0 {
                         // Found the root edge - convert SPPF to ParseTree
-                        return Some(self.inner.sppf_to_parse_tree(&sppf, edge_id));
+                        return self.inner.sppf_to_parse_tree(&sppf, edge_id);
                     }
                 }
                 // Accepted but no tree (recognizer mode)
@@ -1745,6 +1716,110 @@ mod tests {
     use super::*;
     use crate::grammars::{self, simple_grammar};
 
+    fn parse_pair(rules: &str, input: &str) -> [ParseTree; 2] {
+        let grammar = grammars::load_grammar_from_str(&format!(
+            r#"{{"name":"test","start":"<S>","rules":{{{rules}}}}}"#
+        ))
+        .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "glr-{}-{:?}.csv",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        TableGenerator::new(&grammar)
+            .export_to_csv_numeric(&path)
+            .unwrap();
+        let mut rn = RnglrParser::import_table_from_csv(&path).unwrap();
+        let mut br = BrnglrParser::import_table_from_csv(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let tokens: Vec<_> = grammar
+            .tokenize(input)
+            .unwrap()
+            .into_iter()
+            .map(|t| (t + 1) as i32)
+            .collect();
+        rn.set_grammar(grammar.clone());
+        br.set_grammar(grammar);
+        [rn.parse(&tokens).unwrap(), br.parse(&tokens).unwrap()]
+    }
+
+    #[test]
+    fn extraction_selects_one_alternative() {
+        for tree in parse_pair(
+            r#""<S>":[["<A>"],["<B>"]],"<A>":[["x"]],"<B>":[["x"]]"#,
+            "x",
+        ) {
+            assert_eq!(tree.children.len(), 1);
+            assert_eq!(tree.to_flat_string(), "x");
+        }
+    }
+
+    #[test]
+    fn extraction_returns_one_of_the_expected_expression_trees() {
+        let grammar = grammars::load_grammar_from_file("grammars/expr_ambi.json").unwrap();
+        let path = "table/expr_ambi_glr_table.csv";
+        let mut rn = RnglrParser::import_table_from_csv(path).unwrap();
+        let mut br = BrnglrParser::import_table_from_csv(path).unwrap();
+        rn.set_grammar(grammar.clone());
+        br.set_grammar(grammar.clone());
+        for (input, count) in [("1-2-3", 2), ("1-2-3-4", 5)] {
+            let tokens: Vec<_> = grammar
+                .tokenize(input)
+                .unwrap()
+                .into_iter()
+                .map(|t| (t + 1) as i32)
+                .collect();
+            for (one, all) in [
+                (rn.parse(&tokens), rn.parse_all(&tokens)),
+                (br.parse(&tokens), br.parse_all(&tokens)),
+            ] {
+                let one = one.unwrap();
+                let all = all.unwrap();
+                assert_eq!(all.len(), count);
+                assert!(all.contains(&one));
+                assert_eq!(one.to_flat_string(), input);
+            }
+        }
+    }
+
+    #[test]
+    fn extraction_reuses_nullable_subtrees() {
+        for tree in parse_pair(r#""<S>":[["<A>","<A>","x"]],"<A>":[[]]"#, "x") {
+            assert_eq!(tree.display().matches("<A>").count(), 2);
+            assert_eq!(tree.to_flat_string(), "x");
+        }
+    }
+
+    #[test]
+    fn extraction_preserves_nullable_lhs() {
+        for tree in parse_pair(r#""<S>":[["<A>","x"]],"<A>":[["<B>"]],"<B>":[[]]"#, "x") {
+            assert_eq!(tree.children[0].name.to_string(), "<A>");
+            assert_eq!(tree.children[0].children[0].name.to_string(), "<B>");
+        }
+    }
+
+    #[test]
+    fn extraction_nullable_ids_are_unique() {
+        let g = grammars::load_grammar_from_file("grammars/json.json").unwrap();
+        let ids = RnglrParser::compute_i_map(&g);
+        assert_eq!(ids.len(), ids.values().collect::<HashSet<_>>().len());
+    }
+
+    #[test]
+    fn extraction_skips_cyclic_alternative() {
+        let mut forest = ParserSPPF::new(HashMap::default());
+        let root = forest.create_node(-1, 0);
+        let child = forest.create_node(-2, 0);
+        let leaf = forest.create_node(1, 0);
+        forest.get_node_mut(root).add_children(vec![child]);
+        forest.get_node_mut(root).add_children(vec![leaf]);
+        forest.get_node_mut(child).add_children(vec![root]);
+        let parser = RnglrParser::new(HashMap::default());
+        let tree = parser.sppf_to_parse_tree(&forest, root).unwrap();
+        assert_eq!(tree.children.len(), 1);
+        assert!(tree.children[0].is_leaf());
+    }
+
     // #[test]
     // fn test_table_generator_creation() {
     //     let grammar = simple_grammar();
@@ -1862,11 +1937,12 @@ mod tests {
         let grammar =
             grammars::load_grammar_from_file("grammars/json.json").expect("Failed to load grammar");
         let table_gen = TableGenerator::new(&grammar);
-        let table_path = "table/json_glr_table.csv";
+        // The human-readable export must not overwrite the numeric benchmark table.
+        let path = std::env::temp_dir().join(format!("glr-json-{}.csv", std::process::id()));
         table_gen
-            .export_to_csv(table_path)
+            .export_to_csv(&path)
             .expect("Failed to export JSON CSV");
-        println!("Exported JSON grammar parse table to {}", table_path);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
